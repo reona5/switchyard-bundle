@@ -28,15 +28,38 @@ format = "openai_chat"
 base_url = "https://api.fireworks.ai/inference/v1"
 api_key_env = "FIREWORKS_API_KEY"
 
-# classifier は weak と同じモデルを judge として兼用する。
+# classifier には strong と同じ V4 Pro を使う。以前は weak（V4 Flash）を judge に
+# 兼用していたが、その構成では 266 ターン連続で weak が選ばれ、strong が一度も
+# 選ばれなかった。壊れている側のモデルに「自分で足りるか」を訊いていたことになる。
+# judge が見るのは recent_turn_window 分だけなので、Pro にしても課金は小さい。
+#
 # judge の出力は確率であって文章ではないので、思考させても時間とトークンを
 # 捨てるだけになる。Fireworks は model card に載っていない "none" を受ける。
 # temperature 0 は閾値際の判定が再実行ごとに揺れるのを抑えるため。
+#
+# client を strong と分けているのは、server が (llm_client, model id) の組で target を
+# 重複排除するため。同じ id を素の fireworks client で共有すると、extra_body の違いに
+# 関わらず classifier か strong のどちらかが黙って消える。
 [targets.classifier]
-id = "accounts/fireworks/models/deepseek-v4-flash-0731"
+id = "accounts/fireworks/models/deepseek-v4-pro-0813"
 llm_client = "fireworks_judge"
 extra_body = { reasoning_effort = "none", temperature = 0 }
 
+# weak は V4 Flash（-0731）。安さを優先して意図的にこれを選んでいる。
+#
+# 既知の不具合として、長い agentic 文脈で tool call を構造化出力せず、本文テキストに
+# `<tool_calls><invoke name="...">` と書いて stop で終わることがある。クライアントからは
+# ツールを呼ばずに黙ったターンに見えるので、エージェントがそこで止まる。pi の全セッション
+# 実測で 282 ターン中 17 回（6.0%）。同期間の V4 Pro 200 ターン / Kimi K3 361 ターンでは
+# 0 回で、この機種固有。
+#
+# 逃げ場は無い。スナップショットを外した deepseek-v4-flash は Fireworks に存在せず
+# （"Model not found, inaccessible, and/or not deployed"）、V4 Flash 系はこの -0731 だけ。
+# 止まるのが我慢できなくなったら、weak を minimax-m3（0.3/1.2、512K、tool call 確認済み）
+# か V4 Pro に寄せるか、pi 側で strong-only / k3-only を選ぶこと。
+#
+# 短い単発リクエストでは -0731 でも正常に tool call を返す（実測 3/3）。この種の切り分けを
+# プローブでやろうとしても無駄になる。実作業のセッションログで判断すること。
 [targets.weak]
 id = "accounts/fireworks/models/deepseek-v4-flash-0731"
 llm_client = "fireworks"
@@ -60,7 +83,13 @@ mode = "capability"
 classifier_target = "classifier"
 strong_target = "strong"
 weak_target = "weak"
-base_threshold = 0.75
+# 0.75 は他所から引き継いだ校正値で、この構成では高すぎた。実測で auto は 266 回
+# 連続 weak を選び、strong は 0 回。閾値は測り直したうえで下げること。ここは再校正の
+# 出発点であって、確定値ではない。
+# base_threshold + 2 * threshold_step <= 1 が起動時に検証される（超えると
+# 「invalid server config」で落ち、restart: unless-stopped なので再起動を繰り返す）。
+# threshold_step = 0.1 なら base_threshold の上限は 0.8。
+base_threshold = 0.4
 threshold_step = 0.1
 session_affinity = true
 message_hash_fallback = true
